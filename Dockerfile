@@ -19,22 +19,19 @@ RUN curl -fsSL https://deno.land/install.sh | sh \
 
 # Create non-root user and writable virtualenv so runtime yt-dlp auto-updates work without root
 RUN useradd -m -u 1000 botuser \
+    && mkdir -p /opt/venv /app/data /app/downloads \
     && python -m venv /opt/venv \
-    && chown -R botuser:botuser /opt/venv
+    && chown -R botuser:botuser /opt/venv /app
 
 WORKDIR /app
+USER botuser
 
-COPY requirements.txt .
+COPY --chown=botuser:botuser requirements.txt .
 RUN /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt \
     && /opt/venv/bin/pip install --no-cache-dir -U --pre "yt-dlp[default]"
 
-COPY bot/ ./bot/
-COPY scripts/ ./scripts/
-
-RUN mkdir -p /app/data /app/downloads \
-    && chown -R botuser:botuser /app /opt/venv
-
-USER botuser
+COPY --chown=botuser:botuser bot/ ./bot/
+COPY --chown=botuser:botuser scripts/ ./scripts/
 
 CMD ["python", "-m", "bot.main"]
