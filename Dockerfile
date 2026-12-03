@@ -1,66 +1,40 @@
-# ==============================================================================
-# Multi-Stage Build for Telegram Media Downloader Bot
-# Stage 1: Build statically linked Go binary
-# Stage 2: Debian Python 3.11 with FFmpeg, Deno, yt-dlp[curl-cffi] & bgutil
-# ==============================================================================
-
-# Stage 1: Build static Go executable
-FROM golang:1.23-alpine AS builder
-
-WORKDIR /build
-
-# Cache Go modules
-COPY go.mod go.sum ./
-RUN go mod download
-
-# Copy source code and build statically linked binary without CGO
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bot main.go
-
-# Stage 2: Runtime environment with Python 3.11 slim, Deno, yt-dlp with curl-cffi, and bgutil
 FROM python:3.11-slim
 
-# Install system dependencies: FFmpeg, curl, ca-certificates, tzdata, aria2, unzip, nodejs
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
+
+# System dependencies: ffmpeg for merging/transcoding, curl/unzip for Deno
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
     ca-certificates \
-    tzdata \
-    aria2 \
     unzip \
-    nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Install official Deno runtime for YouTube JS challenge solving
+# Install Deno (JavaScript runtime required for YouTube EJS challenge solving)
 RUN curl -fsSL https://deno.land/install.sh | sh \
     && cp /root/.deno/bin/deno /usr/local/bin/deno \
     && rm -rf /root/.deno
 
-# Install yt-dlp with default dependencies and bgutil PO Token plugin
-RUN pip install --no-cache-dir "yt-dlp[default]" bgutil-ytdlp-pot-provider
-
-# Configure global yt-dlp config: enable Deno, remote EJS components from GitHub, and IPv4
-RUN mkdir -p /etc && printf -- "--js-runtimes deno\n--remote-components ejs:github\n--force-ipv4\n" > /etc/yt-dlp.conf
+# Create non-root user and writable virtualenv so runtime yt-dlp auto-updates work without root
+RUN useradd -m -u 1000 botuser \
+    && python -m venv /opt/venv \
+    && chown -R botuser:botuser /opt/venv
 
 WORKDIR /app
 
-# Create necessary persistent data and download directories
-RUN mkdir -p /app/data /app/downloads
+COPY requirements.txt .
+RUN /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt \
+    && /opt/venv/bin/pip install --no-cache-dir -U --pre "yt-dlp[default]"
 
-# Copy compiled binary from builder
-COPY --from=builder /build/bot /app/bot
+COPY bot/ ./bot/
+COPY scripts/ ./scripts/
 
-# Copy entrypoint script for auto-updating yt-dlp on container start
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN mkdir -p /app/data /app/downloads \
+    && chown -R botuser:botuser /app /opt/venv
 
-# Set default environment variables
-ENV DB_PATH=/app/data/bot.db \
-    DOWNLOAD_DIR=/app/downloads \
-    YTDLP_PATH=yt-dlp \
-    FFMPEG_PATH=ffmpeg
+USER botuser
 
-VOLUME ["/app/data", "/app/downloads"]
-
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["/app/bot"]
+CMD ["python", "-m", "bot.main"]

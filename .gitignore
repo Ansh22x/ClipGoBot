@@ -3,6 +3,14 @@
 bot.exe
 *.exe
 
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
 # Database and secrets
 data/*.db
 data/*.db-wal
@@ -12,6 +20,7 @@ data/*.db-shm
 *cookies.txt
 cookies.txt
 data/cookies.txt
+data/cookies.json
 
 # Temporary downloaded media
 downloads/*
