@@ -9,6 +9,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+bot.log*
 
 # Database and secrets
 data/*.db

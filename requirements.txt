@@ -1,4 +1,6 @@
 aiogram>=3.13.0,<4.0.0
 pydantic-settings>=2.4.0
 python-dotenv>=1.0.1
+# Keep yt-dlp unpinned; update to latest nightly with:
+# pip install -U --pre "yt-dlp[default]"
 yt-dlp[default]

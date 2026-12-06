@@ -160,20 +160,14 @@ def build_media_router(
                 pass
 
         except DownloadError as exc:
+            logger.error(f"DownloadError user_msg={exc.user_message!r} detail={exc.detail}")
+            await status_msg.edit_text(f"❌ {html.escape(exc.user_message)}")
+        except PermissionError as exc:
             logger.error(traceback.format_exc())
-            detail = (exc.detail or str(exc)).strip()
-            if len(detail) > 3000:
-                detail = "..." + detail[-3000:]
-            await status_msg.edit_text(
-                f"❌ {html.escape(exc.user_message)}\n\n"
-                f"<b>Debug Error:</b>\n<pre>{html.escape(detail)}</pre>"
-            )
-        except Exception as e:
+            await status_msg.edit_text("❌ Server storage permission error. Please contact the bot admin.")
+        except Exception:
             logger.error(traceback.format_exc())
-            err_text = str(e) or repr(e)
-            if len(err_text) > 3000:
-                err_text = err_text[:3000] + "..."
-            await status_msg.edit_text(f"❌ Error: <pre>{html.escape(err_text)}</pre>")
+            await status_msg.edit_text("❌ Failed to process your request. Please try again later.")
         finally:
             if result is not None:
                 result.cleanup()

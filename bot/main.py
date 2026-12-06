@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import shutil
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -23,6 +25,12 @@ logger = logging.getLogger(__name__)
 async def main() -> None:
     settings = get_settings()
     setup_logging(settings.log_level)
+
+    download_dir = settings.resolved_download_dir
+    os.makedirs(download_dir, exist_ok=True)
+    logger.info(f"Download directory ready path={download_dir}")
+    if not shutil.which("ffmpeg"):
+        logger.warning("ffmpeg not found in PATH; video merging and MP3 extraction will fail")
 
     session: AiohttpSession | None = None
     if settings.local_bot_api_url:

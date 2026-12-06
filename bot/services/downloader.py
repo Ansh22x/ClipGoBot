@@ -110,7 +110,9 @@ def map_ytdlp_error(raw_error: str) -> str:
     ):
         return "This video is unavailable or geo-restricted."
     if "unsupported url" in lower:
-        return "Unsupported URL."
+        return "Unsupported link."
+    if "ffmpeg" in lower or "ffprobe" in lower:
+        return "Server configuration error: ffmpeg is missing."
     return "Failed to download media. Please try another link or try again later."
 
 
@@ -213,7 +215,13 @@ def _sync_download_attempt(
     max_height: int,
     verbose: bool = False,
 ) -> tuple[DownloadResult, list[str]]:
-    base_temp = Path(settings.temp_dir)
+    if not shutil.which("ffmpeg"):
+        raise DownloadError(
+            "Server configuration error: ffmpeg is missing.",
+            detail="ffmpeg executable not found in PATH",
+        )
+
+    base_temp = settings.resolved_download_dir
     base_temp.mkdir(parents=True, exist_ok=True)
     job_dir = base_temp / uuid.uuid4().hex
     job_dir.mkdir(parents=True, exist_ok=True)
