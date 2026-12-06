@@ -18,7 +18,7 @@ from aiogram.types import (
 from bot.config import Settings
 from bot.services.downloader import DownloadError, DownloadResult, MediaMode, download_media
 from bot.utils.ratelimit import DownloadQueue, RateLimiter
-from bot.utils.urls import ValidatedURL, extract_first_url, validate_media_url
+from bot.utils.urls import ValidatedURL, extract_supported_url
 
 logger = logging.getLogger(__name__)
 
@@ -37,16 +37,8 @@ def build_media_router(
         if not message.text or not message.from_user:
             return
 
-        raw_url = extract_first_url(message.text)
-        if not raw_url:
-            return
-
-        validated = validate_media_url(raw_url)
+        validated = extract_supported_url(message.text)
         if not validated:
-            await message.reply(
-                "❌ Unsupported site or invalid URL.\n"
-                "Supported: YouTube, Instagram, Facebook, TikTok, and X/Twitter."
-            )
             return
 
         wait_seconds = rate_limiter.check(message.from_user.id)
