@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import html
 import logging
+import traceback
 import uuid
 from typing import cast
 
@@ -158,10 +160,20 @@ def build_media_router(
                 pass
 
         except DownloadError as exc:
-            await status_msg.edit_text(f"❌ {exc.user_message}")
-        except Exception:
-            logger.exception("Unexpected error handling download callback")
-            await status_msg.edit_text("❌ An unexpected error occurred. Please try again later.")
+            logger.error(traceback.format_exc())
+            detail = (exc.detail or str(exc)).strip()
+            if len(detail) > 3000:
+                detail = "..." + detail[-3000:]
+            await status_msg.edit_text(
+                f"❌ {html.escape(exc.user_message)}\n\n"
+                f"<b>Debug Error:</b>\n<pre>{html.escape(detail)}</pre>"
+            )
+        except Exception as e:
+            logger.error(traceback.format_exc())
+            err_text = str(e) or repr(e)
+            if len(err_text) > 3000:
+                err_text = err_text[:3000] + "..."
+            await status_msg.edit_text(f"❌ Error: <pre>{html.escape(err_text)}</pre>")
         finally:
             if result is not None:
                 result.cleanup()
