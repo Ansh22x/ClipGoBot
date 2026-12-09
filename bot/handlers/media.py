@@ -24,7 +24,12 @@ from bot.config import Settings
 from bot.services.cache import CacheEntry, FileIdCache
 from bot.services.downloader import DownloadError, DownloadResult, MediaMode, download_media
 from bot.utils.ratelimit import DownloadQueue, RateLimiter
-from bot.utils.urls import ValidatedURL, extract_supported_url, resolve_and_clean_url
+from bot.utils.urls import (
+    RedirectResolutionError,
+    ValidatedURL,
+    extract_supported_url,
+    resolve_and_clean_url,
+)
 
 logger = logging.getLogger(__name__)
 _PHOTO_LIMIT_BYTES = 10 * 1024 * 1024
@@ -242,8 +247,16 @@ def build_media_router(
         if not isinstance(status_msg, Message):
             return
 
-        # Resolve short links (pin.it, redd.it, Reddit /s/) & strip tracking params
-        target_url = await resolve_and_clean_url(validated.url)
+        # Resolve short links (pin.it, redd.it, Reddit /s/) through scoped proxy & strip tracking params
+        try:
+            target_url = await resolve_and_clean_url(
+                validated.url,
+                proxy_url=settings.proxy_for_url(validated.url),
+            )
+        except RedirectResolutionError as exc:
+            logger.error(f"RedirectResolutionError url={validated.url} detail={exc.detail}")
+            await status_msg.edit_text(f"❌ {html.escape(exc.user_message)}")
+            return
 
         # 1. Check file_id cache before downloading
         cached = await file_cache.get(target_url, quality_key)
@@ -311,15 +324,18 @@ def build_media_router(
                 pass
 
         except DownloadError as exc:
-            logger.error(f"DownloadError user_msg={exc.user_message!r} detail={exc.detail}")
+            logger.error(f"DownloadError extractor={exc.extractor} user_msg={exc.user_message!r} detail={exc.detail}")
             await status_msg.edit_text(f"❌ {html.escape(exc.user_message)}")
             if exc.is_blocked:
-                logger.error(f"ADMIN_ALERT: Server blocked by {validated.platform} for {target_url}")
+                logger.error(
+                    f"ADMIN_ALERT: extractor={exc.extractor} blocked on {target_url} | {exc.first_error_line}"
+                )
                 if status_msg.bot and settings.admin_ids:
                     alert = (
-                        f"🚨 <b>Site Block Alert ({html.escape(validated.platform)})</b>\n"
-                        f"URL: <code>{html.escape(target_url)}</code>\n"
-                        f"Error: <code>{html.escape(exc.detail[:300])}</code>"
+                        f"🚨 <b>Site Block Alert</b>\n"
+                        f"<b>Extractor:</b> <code>{html.escape(exc.extractor or validated.platform)}</code>\n"
+                        f"<b>URL:</b> <code>{html.escape(target_url)}</code>\n"
+                        f"<b>Error:</b> <code>{html.escape(exc.first_error_line)}</code>"
                     )
                     for admin_id in settings.admin_ids:
                         try:

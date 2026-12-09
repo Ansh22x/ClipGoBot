@@ -13,7 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 from bot.config import Settings
 from bot.services.downloader import DownloadError, download_media
 from bot.utils.logging import setup_logging
-from bot.utils.urls import resolve_and_clean_url, validate_media_url
+from bot.utils.urls import RedirectResolutionError, resolve_and_clean_url, validate_media_url
 
 
 async def run_test(url: str, mode: str, height: int) -> int:
@@ -23,13 +23,20 @@ async def run_test(url: str, mode: str, height: int) -> int:
         print(f"[ERROR] Invalid or unsupported URL: {url}")
         return 1
 
-    target_url = await resolve_and_clean_url(validated.url)
-
     # Load .env if present, using a dummy token so Telegram is not required
     try:
         settings = Settings()  # type: ignore[call-arg]
     except Exception:
         settings = Settings(BOT_TOKEN="test-only-dummy-token")  # type: ignore[call-arg]
+
+    try:
+        target_url = await resolve_and_clean_url(
+            validated.url,
+            proxy_url=settings.proxy_for_url(validated.url),
+        )
+    except RedirectResolutionError as exc:
+        print(f"[FAIL] user_msg={exc.user_message!r} detail={exc.detail}")
+        return 2
 
     print(f"Testing platform={validated.platform} url={target_url} mode={mode} max_height={height}")
     result = None

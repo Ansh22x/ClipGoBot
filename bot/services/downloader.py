@@ -22,11 +22,26 @@ MediaMode = Literal["video", "audio", "images"]
 class DownloadError(Exception):
     """Error carrying a safe user-facing message and internal diagnostic details."""
 
-    def __init__(self, user_message: str, detail: str = "", is_blocked: bool = False) -> None:
+    def __init__(
+        self,
+        user_message: str,
+        detail: str = "",
+        is_blocked: bool = False,
+        extractor: str = "",
+    ) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.detail = detail
         self.is_blocked = is_blocked
+        self.extractor = extractor
+
+    @property
+    def first_error_line(self) -> str:
+        for line in self.detail.splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped[:250]
+        return self.user_message
 
 
 @dataclass
@@ -108,7 +123,19 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
             "blocked",
         )
     ):
-        return "This site is temporarily blocking the server. The admin has been notified.", True
+        return "This site is blocking the server (403/429). The admin has been notified.", True
+    if any(
+        k in lower
+        for k in (
+            "no video formats",
+            "no formats found",
+            "no video",
+            "there is no video",
+            "no media",
+            "unable to extract",
+        )
+    ):
+        return "No downloadable media was found in this post.", False
     if any(
         k in lower
         for k in (
@@ -121,13 +148,12 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
             "404",
             "not found",
             "unsupported url",
-            "no video",
         )
     ):
         return "This post is unsupported, unavailable, or has been deleted.", False
     if "ffmpeg" in lower or "ffprobe" in lower:
         return "Server configuration error: ffmpeg is missing.", False
-    return "Failed to download media. Please try another link or try again later.", False
+    return "Could not extract media from this post (site may have changed or requires cookies).", False
 
 
 def _build_ydl_opts(
@@ -138,6 +164,7 @@ def _build_ydl_opts(
     ydl_logger: _YTDLPLogger,
     player_clients: Optional[list[str]] = None,
     verbose: bool = False,
+    proxy_url: Optional[str] = None,
 ) -> dict[str, Any]:
     outtmpl = str(job_dir / "%(id)s.%(ext)s")
 
@@ -172,8 +199,8 @@ def _build_ydl_opts(
     if extractor_args:
         opts["extractor_args"] = extractor_args
 
-    if settings.proxy_url:
-        opts["proxy"] = settings.proxy_url
+    if proxy_url:
+        opts["proxy"] = proxy_url
 
     cookies_path = settings.resolved_cookies_path
     if cookies_path:
@@ -261,10 +288,12 @@ def _generate_thumbnail_ffmpeg(video_path: Path, out_dir: Path) -> Optional[Path
 
 
 _GALLERY_DL_TRIGGER_PHRASES = (
+    "no video formats",
+    "no formats found",
+    "unable to extract",
     "no video",
     "there is no video",
     "unsupported url",
-    "no formats found",
     "no media",
     "could not find",
 )
@@ -283,6 +312,7 @@ def _sync_gallery_dl_fallback(
     url: str,
     platform: str,
     job_dir: Path,
+    proxy_url: Optional[str] = None,
 ) -> tuple[Optional[DownloadResult], str]:
     """Fallback to gallery-dl for image-only posts (Pinterest, Reddit galleries, etc.)."""
     if not shutil.which("gallery-dl"):
@@ -296,8 +326,8 @@ def _sync_gallery_dl_fallback(
     cookies_path = settings.resolved_cookies_path
     if cookies_path:
         cmd.extend(["--cookies", str(cookies_path)])
-    if settings.proxy_url:
-        cmd.extend(["--proxy", settings.proxy_url])
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
     cmd.extend(["--", url])
 
     dl_start = time.perf_counter()
@@ -394,6 +424,7 @@ def _sync_download_attempt(
                 leftover.unlink(missing_ok=True)
 
         ydl_logger = _YTDLPLogger(verbose=verbose)
+        scoped_proxy = settings.proxy_for_url(url)
         opts = _build_ydl_opts(
             settings=settings,
             job_dir=job_dir,
@@ -402,6 +433,7 @@ def _sync_download_attempt(
             ydl_logger=ydl_logger,
             player_clients=clients,
             verbose=verbose,
+            proxy_url=scoped_proxy,
         )
 
         try:
@@ -457,17 +489,21 @@ def _sync_download_attempt(
     if last_exc:
         combined_detail = f"{last_exc}\n{combined_detail}".strip()
 
+    extractor_name = f"yt-dlp ({platform})"
     if mode != "audio" and _should_try_gallery_dl(combined_detail):
         logger.info(f"yt-dlp found no video for {platform}, trying gallery-dl fallback")
-        g_res, g_err = _sync_gallery_dl_fallback(settings, url, platform, job_dir)
+        g_res, g_err = _sync_gallery_dl_fallback(
+            settings, url, platform, job_dir, proxy_url=settings.proxy_for_url(url)
+        )
         if g_res is not None:
             return g_res, all_logs
+        extractor_name = f"yt-dlp + gallery-dl ({platform})"
         if g_err:
             combined_detail = f"{combined_detail}\n[gallery-dl] {g_err}".strip()
 
     shutil.rmtree(job_dir, ignore_errors=True)
     user_msg, is_blocked = map_ytdlp_error(combined_detail)
-    raise DownloadError(user_msg, detail=combined_detail, is_blocked=is_blocked)
+    raise DownloadError(user_msg, detail=combined_detail, is_blocked=is_blocked, extractor=extractor_name)
 
 
 async def download_media(

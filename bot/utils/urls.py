@@ -147,22 +147,42 @@ def strip_tracking_params(raw_url: str) -> str:
     )
 
 
+def _is_reddit_share_link(raw_url: str) -> bool:
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    return _host_matches(host, "reddit.com") and bool(
+        re.match(r"^/r/[^/?#]+/s/[^/?#]+", parsed.path, re.IGNORECASE)
+    )
+
+
+class RedirectResolutionError(Exception):
+    """Raised when a short/share link (e.g. Reddit /s/) cannot be resolved."""
+
+    def __init__(self, user_message: str, detail: str = "") -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.detail = detail
+
+
 def _needs_redirect_resolution(raw_url: str) -> bool:
     parsed = urlparse(raw_url)
     host = (parsed.hostname or "").lower()
     if _host_matches(host, "pin.it") or _host_matches(host, "redd.it"):
         return True
-    if _host_matches(host, "reddit.com") and re.match(r"^/r/[^/?#]+/s/[^/?#]+", parsed.path, re.IGNORECASE):
-        return True
-    return False
+    return _is_reddit_share_link(raw_url)
 
 
-async def resolve_and_clean_url(raw_url: str, timeout: float = 8.0) -> str:
+async def resolve_and_clean_url(
+    raw_url: str,
+    proxy_url: Optional[str] = None,
+    timeout: float = 8.0,
+) -> str:
     """Resolve short links (pin.it, redd.it, Reddit /s/ share links) and strip tracking params."""
     target = raw_url.strip()
     if not _needs_redirect_resolution(target):
         return strip_tracking_params(target)
 
+    is_reddit_share = _is_reddit_share_link(target)
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -170,15 +190,49 @@ async def resolve_and_clean_url(raw_url: str, timeout: float = 8.0) -> str:
         )
     }
     client_timeout = aiohttp.ClientTimeout(total=timeout)
+
+    connector = None
+    http_proxy: Optional[str] = None
+    if proxy_url:
+        if proxy_url.lower().startswith("socks"):
+            try:
+                from aiohttp_socks import ProxyConnector  # type: ignore[import-untyped]
+
+                connector = ProxyConnector.from_url(proxy_url)
+            except ImportError:
+                connector = None
+        else:
+            http_proxy = proxy_url
+
     try:
-        async with aiohttp.ClientSession(timeout=client_timeout, headers=headers) as session:
-            async with session.head(target, allow_redirects=True) as resp:
+        async with aiohttp.ClientSession(
+            timeout=client_timeout, headers=headers, connector=connector
+        ) as session:
+            async with session.head(target, allow_redirects=True, proxy=http_proxy) as resp:
                 resolved = str(resp.url)
-                if resp.status in (403, 405) or resolved == target:
-                    async with session.get(target, allow_redirects=True) as get_resp:
+                status = resp.status
+                if status in (403, 405, 429) or resolved == target:
+                    async with session.get(target, allow_redirects=True, proxy=http_proxy) as get_resp:
                         resolved = str(get_resp.url)
-            return strip_tracking_params(resolved)
-    except Exception:
+                        status = get_resp.status
+
+            cleaned = strip_tracking_params(resolved)
+            if is_reddit_share and _is_reddit_share_link(cleaned):
+                raise RedirectResolutionError(
+                    "Could not resolve this Reddit share link (Reddit may be blocking the server). "
+                    "Try opening it in your browser and sending the full post URL.",
+                    detail=f"status={status} unresolved={cleaned}",
+                )
+            return cleaned
+    except RedirectResolutionError:
+        raise
+    except Exception as exc:
+        if is_reddit_share:
+            raise RedirectResolutionError(
+                "Could not resolve this Reddit share link (Reddit may be blocking the server). "
+                "Try opening it in your browser and sending the full post URL.",
+                detail=str(exc),
+            ) from exc
         return strip_tracking_params(target)
 
 

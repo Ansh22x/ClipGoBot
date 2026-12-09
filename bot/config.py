@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Optional
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,6 +25,10 @@ class Settings(BaseSettings):
     bot_token: str = Field(..., alias="BOT_TOKEN")
     cookies_file: Optional[str] = Field(default=None, alias="COOKIES_FILE")
     proxy_url: Optional[str] = Field(default=None, alias="PROXY_URL")
+    proxy_domains_raw: str = Field(
+        default="reddit.com,redd.it,pinterest.com,pin.it",
+        alias="PROXY_DOMAINS",
+    )
     yt_pot_provider_url: Optional[str] = Field(default=None, alias="YT_POT_PROVIDER_URL")
     tg_api_base_url: str = Field(
         default="https://api.telegram.org",
@@ -78,6 +84,25 @@ class Settings(BaseSettings):
             if part.lstrip("-").isdigit():
                 ids.append(int(part))
         return ids
+
+    @property
+    def proxy_domains(self) -> list[str]:
+        return [d.strip().lower().lstrip(".") for d in self.proxy_domains_raw.split(",") if d.strip()]
+
+    def proxy_for_url(self, url: str) -> Optional[str]:
+        """Return PROXY_URL only if the URL's host matches PROXY_DOMAINS."""
+        if not self.proxy_url:
+            return None
+        host = (urlparse(url).hostname or "").lower().strip(".")
+        if not host:
+            return None
+        domains = self.proxy_domains
+        for d in domains:
+            if host == d or host.endswith(f".{d}"):
+                return self.proxy_url
+        if "pinterest.com" in domains and re.match(r"^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,}(?:\.[a-z]{2,})?$", host):
+            return self.proxy_url
+        return None
 
     @property
     def max_upload_bytes(self) -> int:
