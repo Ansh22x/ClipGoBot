@@ -13,7 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 from bot.config import Settings
 from bot.services.downloader import DownloadError, download_media
 from bot.utils.logging import setup_logging
-from bot.utils.urls import validate_media_url
+from bot.utils.urls import resolve_and_clean_url, validate_media_url
 
 
 async def run_test(url: str, mode: str, height: int) -> int:
@@ -23,18 +23,20 @@ async def run_test(url: str, mode: str, height: int) -> int:
         print(f"[ERROR] Invalid or unsupported URL: {url}")
         return 1
 
+    target_url = await resolve_and_clean_url(validated.url)
+
     # Load .env if present, using a dummy token so Telegram is not required
     try:
         settings = Settings()  # type: ignore[call-arg]
     except Exception:
         settings = Settings(BOT_TOKEN="test-only-dummy-token")  # type: ignore[call-arg]
 
-    print(f"Testing platform={validated.platform} url={validated.url} mode={mode} max_height={height}")
+    print(f"Testing platform={validated.platform} url={target_url} mode={mode} max_height={height}")
     result = None
     try:
         result = await download_media(
             settings=settings,
-            url=validated.url,
+            url=target_url,
             platform=validated.platform,
             mode="audio" if mode == "audio" else "video",
             max_height=height,
@@ -42,8 +44,8 @@ async def run_test(url: str, mode: str, height: int) -> int:
         )
         size_mb = round(result.file_size / (1024 * 1024), 2)
         print(
-            f"[PASS] title={result.title!r} file={result.file_path.name} "
-            f"size={size_mb}MB duration={result.duration}s dims={result.width}x{result.height}"
+            f"[PASS] mode={result.mode} title={result.title!r} file={result.file_path.name} "
+            f"files={len(result.extra_files) or 1} size={size_mb}MB duration={result.duration}s dims={result.width}x{result.height}"
         )
         return 0
     except DownloadError as exc:

@@ -30,8 +30,16 @@ class Settings(BaseSettings):
     )
     local_api_mode: bool = Field(default=False, alias="LOCAL_API_MODE")
     max_upload_mb: int = Field(default=50, ge=1, le=2000, alias="MAX_UPLOAD_MB")
+    max_height: int = Field(default=720, ge=144, le=4320, alias="MAX_HEIGHT")
+    use_aria2c: bool = Field(default=False, alias="USE_ARIA2C")
+    shared_download_dir: bool = Field(default=False, alias="SHARED_DOWNLOAD_DIR")
 
-    max_concurrency: int = Field(default=3, ge=1, le=20, alias="MAX_CONCURRENCY")
+    max_concurrency: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        validation_alias=AliasChoices("MAX_CONCURRENT_DOWNLOADS", "MAX_CONCURRENCY"),
+    )
     rate_limit_seconds: float = Field(default=5.0, ge=0.0, alias="RATE_LIMIT_SECONDS")
     temp_dir: str = Field(
         default=str(BASE_DIR / "downloads"),
@@ -39,8 +47,9 @@ class Settings(BaseSettings):
     )
     ytdlp_auto_update_hours: int = Field(default=12, ge=1, alias="YTDLP_AUTO_UPDATE_HOURS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    admin_ids_raw: Optional[str] = Field(default=None, alias="ADMIN_IDS")
 
-    @field_validator("cookies_file", "proxy_url", "yt_pot_provider_url", mode="before")
+    @field_validator("cookies_file", "proxy_url", "yt_pot_provider_url", "admin_ids_raw", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[str]:
         if isinstance(value, str):
@@ -58,6 +67,17 @@ class Settings(BaseSettings):
     @property
     def use_custom_api_server(self) -> bool:
         return self.local_api_mode or self.tg_api_base_url.rstrip("/") != "https://api.telegram.org"
+
+    @property
+    def admin_ids(self) -> list[int]:
+        if not self.admin_ids_raw:
+            return []
+        ids: list[int] = []
+        for part in self.admin_ids_raw.split(","):
+            part = part.strip()
+            if part.lstrip("-").isdigit():
+                ids.append(int(part))
+        return ids
 
     @property
     def max_upload_bytes(self) -> int:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -15,16 +16,17 @@ from bot.config import Settings
 
 logger = logging.getLogger(__name__)
 
-MediaMode = Literal["video", "audio"]
+MediaMode = Literal["video", "audio", "images"]
 
 
 class DownloadError(Exception):
     """Error carrying a safe user-facing message and internal diagnostic details."""
 
-    def __init__(self, user_message: str, detail: str = "") -> None:
+    def __init__(self, user_message: str, detail: str = "", is_blocked: bool = False) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.detail = detail
+        self.is_blocked = is_blocked
 
 
 @dataclass
@@ -38,6 +40,9 @@ class DownloadResult:
     height: int = 0
     thumbnail_path: Optional[Path] = None
     file_size: int = 0
+    download_sec: float = 0.0
+    processing_sec: float = 0.0
+    extra_files: list[Path] = field(default_factory=list)
 
     def cleanup(self) -> None:
         shutil.rmtree(self.job_dir, ignore_errors=True)
@@ -67,36 +72,43 @@ class _YTDLPLogger:
         self.messages.append(f"ERROR: {msg}")
 
 
-def map_ytdlp_error(raw_error: str) -> str:
-    """Convert raw yt-dlp error text into a clean, safe user-facing message."""
+def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
+    """Convert raw yt-dlp/gallery-dl error text into (user_message, is_blocked)."""
     lower = raw_error.lower()
-    if any(k in lower for k in ("private video", "this video is private", "only available to members")):
-        return "This video is private."
     if any(
         k in lower
         for k in (
+            "private video",
+            "this video is private",
+            "only available to members",
+            "nsfw",
+            "over 18",
+            "quarantined",
             "login required",
             "sign in to confirm your age",
             "cookies are required",
             "authentication",
             "must be logged in",
             "registered users",
+            "http error 401",
         )
     ):
-        return "Login required to download this video."
+        return "This post is private, NSFW, or requires login.", False
     if any(
         k in lower
         for k in (
             "sign in to confirm you’re not a bot",
             "sign in to confirm you're not a bot",
             "429",
+            "403",
+            "forbidden",
             "too many requests",
             "rate-limit",
             "rate limit",
             "blocked",
         )
     ):
-        return "Temporarily blocked, try again later."
+        return "This site is temporarily blocking the server. The admin has been notified.", True
     if any(
         k in lower
         for k in (
@@ -106,14 +118,16 @@ def map_ytdlp_error(raw_error: str) -> str:
             "geo-restricted",
             "has been removed",
             "deleted",
+            "404",
+            "not found",
+            "unsupported url",
+            "no video",
         )
     ):
-        return "This video is unavailable or geo-restricted."
-    if "unsupported url" in lower:
-        return "Unsupported link."
+        return "This post is unsupported, unavailable, or has been deleted.", False
     if "ffmpeg" in lower or "ffprobe" in lower:
-        return "Server configuration error: ffmpeg is missing."
-    return "Failed to download media. Please try another link or try again later."
+        return "Server configuration error: ffmpeg is missing.", False
+    return "Failed to download media. Please try another link or try again later.", False
 
 
 def _build_ydl_opts(
@@ -145,10 +159,15 @@ def _build_ydl_opts(
         "socket_timeout": 30,
         "retries": 3,
         "fragment_retries": 3,
+        "concurrent_fragment_downloads": 8,
         "js_runtimes": {"deno": {}},
         "remote_components": ["ejs:github"],
         "writethumbnail": mode == "video",
     }
+
+    if settings.use_aria2c and shutil.which("aria2c"):
+        opts["external_downloader"] = "aria2c"
+        opts["external_downloader_args"] = {"default": ["-x", "8", "-s", "8", "-k", "1M"]}
 
     if extractor_args:
         opts["extractor_args"] = extractor_args
@@ -171,18 +190,23 @@ def _build_ydl_opts(
         ]
     else:
         opts["format"] = (
+            f"best[height<={max_height}][vcodec^=avc1][acodec^=mp4a][ext=mp4]/"
+            f"best[height<={max_height}][ext=mp4]/"
             f"bestvideo[height<={max_height}][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
             f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"best[height<={max_height}][ext=mp4]/"
             f"best[height<={max_height}]/best"
         )
         opts["merge_output_format"] = "mp4"
         opts["postprocessors"] = [
             {
+                "key": "FFmpegVideoRemuxer",
+                "preferedformat": "mp4",
+            },
+            {
                 "key": "FFmpegThumbnailsConvertor",
                 "format": "jpg",
                 "when": "before_dl",
-            }
+            },
         ]
 
     return opts
@@ -205,6 +229,133 @@ def _find_downloaded_files(job_dir: Path, mode: MediaMode) -> tuple[Optional[Pat
             thumb_file = item
 
     return media_file, thumb_file
+
+
+def _generate_thumbnail_ffmpeg(video_path: Path, out_dir: Path) -> Optional[Path]:
+    thumb_path = out_dir / f"{video_path.stem}_thumb.jpg"
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                "00:00:01",
+                "-i",
+                str(video_path),
+                "-vframes",
+                "1",
+                "-q:v",
+                "4",
+                str(thumb_path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and thumb_path.is_file() and thumb_path.stat().st_size > 0:
+            return thumb_path
+    except Exception as exc:
+        logger.debug(f"Thumbnail generation skipped: {exc}")
+    return None
+
+
+_GALLERY_DL_TRIGGER_PHRASES = (
+    "no video",
+    "there is no video",
+    "unsupported url",
+    "no formats found",
+    "no media",
+    "could not find",
+)
+
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov"}
+
+
+def _should_try_gallery_dl(raw_error: str) -> bool:
+    lower = raw_error.lower()
+    return any(phrase in lower for phrase in _GALLERY_DL_TRIGGER_PHRASES)
+
+
+def _sync_gallery_dl_fallback(
+    settings: Settings,
+    url: str,
+    platform: str,
+    job_dir: Path,
+) -> tuple[Optional[DownloadResult], str]:
+    """Fallback to gallery-dl for image-only posts (Pinterest, Reddit galleries, etc.)."""
+    if not shutil.which("gallery-dl"):
+        return None, "gallery-dl binary not installed"
+
+    for leftover in job_dir.iterdir():
+        if leftover.is_file():
+            leftover.unlink(missing_ok=True)
+
+    cmd = ["gallery-dl", "--no-mtime", "-D", str(job_dir)]
+    cookies_path = settings.resolved_cookies_path
+    if cookies_path:
+        cmd.extend(["--cookies", str(cookies_path)])
+    if settings.proxy_url:
+        cmd.extend(["--proxy", settings.proxy_url])
+    cmd.extend(["--", url])
+
+    dl_start = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "gallery-dl timed out after 60s"
+    except Exception as exc:
+        return None, f"gallery-dl error: {exc}"
+
+    download_sec = time.perf_counter() - dl_start
+    files = sorted(
+        (
+            p
+            for p in job_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in (_IMAGE_EXTS | _VIDEO_EXTS)
+        ),
+        key=lambda p: p.name,
+    )
+    if not files:
+        detail = (proc.stderr or proc.stdout or f"gallery-dl exited rc={proc.returncode}").strip()
+        return None, detail
+
+    total_size = sum(p.stat().st_size for p in files)
+    if len(files) == 1 and files[0].suffix.lower() in _VIDEO_EXTS:
+        thumb = _generate_thumbnail_ffmpeg(files[0], job_dir)
+        return (
+            DownloadResult(
+                file_path=files[0],
+                job_dir=job_dir,
+                mode="video",
+                title=f"{platform.title()} Video",
+                thumbnail_path=thumb,
+                file_size=total_size,
+                download_sec=download_sec,
+            ),
+            "",
+        )
+
+    return (
+        DownloadResult(
+            file_path=files[0],
+            job_dir=job_dir,
+            mode="images",
+            title=f"{platform.title()} Media",
+            file_size=total_size,
+            download_sec=download_sec,
+            extra_files=files,
+        ),
+        "",
+    )
 
 
 def _sync_download_attempt(
@@ -254,18 +405,26 @@ def _sync_download_attempt(
         )
 
         try:
+            dl_start = time.perf_counter()
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
+            download_sec = time.perf_counter() - dl_start
 
+            proc_start = time.perf_counter()
             all_logs.extend(ydl_logger.messages)
             media_file, thumb_file = _find_downloaded_files(job_dir, mode)
             if not media_file or not media_file.exists():
                 raise RuntimeError("yt-dlp finished without producing a media file")
 
+            if mode == "video" and thumb_file is None:
+                thumb_file = _generate_thumbnail_ffmpeg(media_file, job_dir)
+
             title = (info or {}).get("title") or f"{platform.title()} Media"
             duration = int((info or {}).get("duration") or 0)
             width = int((info or {}).get("width") or 0)
             height = int((info or {}).get("height") or 0)
+            file_size = media_file.stat().st_size
+            processing_sec = time.perf_counter() - proc_start
 
             return (
                 DownloadResult(
@@ -277,7 +436,9 @@ def _sync_download_attempt(
                     width=width,
                     height=height,
                     thumbnail_path=thumb_file,
-                    file_size=media_file.stat().st_size,
+                    file_size=file_size,
+                    download_sec=download_sec,
+                    processing_sec=processing_sec,
                 ),
                 all_logs,
             )
@@ -292,11 +453,21 @@ def _sync_download_attempt(
                 )
                 time.sleep(backoff)
 
-    shutil.rmtree(job_dir, ignore_errors=True)
     combined_detail = "\n".join(all_logs[-30:])
     if last_exc:
         combined_detail = f"{last_exc}\n{combined_detail}".strip()
-    raise DownloadError(map_ytdlp_error(combined_detail), detail=combined_detail)
+
+    if mode != "audio" and _should_try_gallery_dl(combined_detail):
+        logger.info(f"yt-dlp found no video for {platform}, trying gallery-dl fallback")
+        g_res, g_err = _sync_gallery_dl_fallback(settings, url, platform, job_dir)
+        if g_res is not None:
+            return g_res, all_logs
+        if g_err:
+            combined_detail = f"{combined_detail}\n[gallery-dl] {g_err}".strip()
+
+    shutil.rmtree(job_dir, ignore_errors=True)
+    user_msg, is_blocked = map_ytdlp_error(combined_detail)
+    raise DownloadError(user_msg, detail=combined_detail, is_blocked=is_blocked)
 
 
 async def download_media(

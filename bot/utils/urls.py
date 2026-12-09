@@ -3,9 +3,28 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import ParseResult, parse_qs, urlparse
+from urllib.parse import ParseResult, parse_qsl, parse_qs, urlencode, urlparse, urlunparse
+
+import aiohttp
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+_TRACKING_PARAMS = {
+    "si",
+    "igsh",
+    "igshid",
+    "fbclid",
+    "gclid",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "feature",
+    "s",
+    "share_id",
+    "rdt",
+    "epp",
+    "invite_code",
+}
 
 _PLATFORM_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
     "instagram": re.compile(r"^/(?:reel|reels|p|tv|share)/[^/?#]+|^/stories/[^/?#]+/[^/?#]+", re.IGNORECASE),
@@ -15,6 +34,11 @@ _PLATFORM_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "tiktok": re.compile(r"^/@[^/?#]+/(?:video|photo)/\d+|^/(?:t|v|share)/[^/?#]+", re.IGNORECASE),
     "twitter": re.compile(r"^/(?:[^/?#]+/status|i/(?:web/)?status|status)/\d+", re.IGNORECASE),
+    "reddit": re.compile(
+        r"^/(?:r/[^/?#]+/(?:comments|s)/[^/?#]+|user/[^/?#]+/comments/[^/?#]+|comments/[^/?#]+|gallery/[^/?#]+)",
+        re.IGNORECASE,
+    ),
+    "pinterest": re.compile(r"^/pin/[^/?#]+", re.IGNORECASE),
 }
 
 PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -41,7 +65,17 @@ PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
         "fxtwitter.com",
         "vxtwitter.com",
     ),
+    "reddit": (
+        "reddit.com",
+        "redd.it",
+        "v.redd.it",
+    ),
+    "pinterest": (
+        "pin.it",
+    ),
 }
+
+_PINTEREST_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,}(?:\.[a-z]{2,})?$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -59,6 +93,8 @@ def detect_platform(host: str) -> Optional[str]:
     for platform, domains in PLATFORM_DOMAINS.items():
         if any(_host_matches(clean_host, d) for d in domains):
             return platform
+    if _PINTEREST_HOST_RE.match(clean_host):
+        return "pinterest"
     return None
 
 
@@ -81,8 +117,69 @@ def _is_valid_media_path(platform: str, parsed: ParseResult) -> bool:
     if platform == "tiktok" and (_host_matches(host, "vm.tiktok.com") or _host_matches(host, "vt.tiktok.com")):
         return len(path.strip("/")) > 0
 
+    if platform == "reddit" and (_host_matches(host, "redd.it") or _host_matches(host, "v.redd.it")):
+        return len(path.strip("/")) > 0
+
+    if platform == "pinterest" and _host_matches(host, "pin.it"):
+        return len(path.strip("/")) > 0
+
     pattern = _PLATFORM_PATH_PATTERNS.get(platform)
     return bool(pattern and pattern.match(path))
+
+
+def strip_tracking_params(raw_url: str) -> str:
+    """Strip fragment and tracking query parameters from a URL."""
+    parsed = urlparse(raw_url.strip())
+    kept_query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
+    ]
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            urlencode(kept_query, doseq=True),
+            "",
+        )
+    )
+
+
+def _needs_redirect_resolution(raw_url: str) -> bool:
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if _host_matches(host, "pin.it") or _host_matches(host, "redd.it"):
+        return True
+    if _host_matches(host, "reddit.com") and re.match(r"^/r/[^/?#]+/s/[^/?#]+", parsed.path, re.IGNORECASE):
+        return True
+    return False
+
+
+async def resolve_and_clean_url(raw_url: str, timeout: float = 8.0) -> str:
+    """Resolve short links (pin.it, redd.it, Reddit /s/ share links) and strip tracking params."""
+    target = raw_url.strip()
+    if not _needs_redirect_resolution(target):
+        return strip_tracking_params(target)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    try:
+        async with aiohttp.ClientSession(timeout=client_timeout, headers=headers) as session:
+            async with session.head(target, allow_redirects=True) as resp:
+                resolved = str(resp.url)
+                if resp.status in (403, 405) or resolved == target:
+                    async with session.get(target, allow_redirects=True) as get_resp:
+                        resolved = str(get_resp.url)
+            return strip_tracking_params(resolved)
+    except Exception:
+        return strip_tracking_params(target)
 
 
 def extract_first_url(text: str) -> Optional[str]:

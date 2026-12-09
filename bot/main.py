@@ -12,9 +12,10 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 
-from bot.config import get_settings
+from bot.config import BASE_DIR, get_settings
 from bot.handlers.commands import router as commands_router
 from bot.handlers.media import build_media_router
+from bot.services.cache import FileIdCache
 from bot.services.updater import auto_update_loop
 from bot.utils.logging import setup_logging
 from bot.utils.ratelimit import DownloadQueue, RateLimiter
@@ -55,9 +56,10 @@ async def main() -> None:
     dp = Dispatcher()
     rate_limiter = RateLimiter(settings.rate_limit_seconds)
     download_queue = DownloadQueue(settings.max_concurrency)
+    file_cache = FileIdCache(BASE_DIR / "data" / "cache.db")
 
     dp.include_router(commands_router)
-    dp.include_router(build_media_router(settings, rate_limiter, download_queue))
+    dp.include_router(build_media_router(settings, rate_limiter, download_queue, file_cache))
 
     updater_task = asyncio.create_task(
         auto_update_loop(settings.ytdlp_auto_update_hours),

@@ -13,8 +13,10 @@ HELP_TEXT = (
     "• Instagram Reels & Posts\n"
     "• Facebook Videos & Reels\n"
     "• TikTok\n"
-    "• X / Twitter\n\n"
-    "After sending a link, choose <b>Video (720p / 480p)</b> or <b>Audio (MP3)</b>."
+    "• X / Twitter\n"
+    "• Reddit (videos, posts & redd.it)\n"
+    "• Pinterest (pins, videos & pin.it)\n\n"
+    "After sending a link, choose <b>Video</b> or <b>Audio (MP3)</b>."
 )
 
 
