@@ -24,7 +24,12 @@ class Settings(BaseSettings):
     cookies_file: Optional[str] = Field(default=None, alias="COOKIES_FILE")
     proxy_url: Optional[str] = Field(default=None, alias="PROXY_URL")
     yt_pot_provider_url: Optional[str] = Field(default=None, alias="YT_POT_PROVIDER_URL")
-    local_bot_api_url: Optional[str] = Field(default=None, alias="LOCAL_BOT_API_URL")
+    tg_api_base_url: str = Field(
+        default="https://api.telegram.org",
+        validation_alias=AliasChoices("TG_API_BASE_URL", "LOCAL_BOT_API_URL"),
+    )
+    local_api_mode: bool = Field(default=False, alias="LOCAL_API_MODE")
+    max_upload_mb: int = Field(default=50, ge=1, le=2000, alias="MAX_UPLOAD_MB")
 
     max_concurrency: int = Field(default=3, ge=1, le=20, alias="MAX_CONCURRENCY")
     rate_limit_seconds: float = Field(default=5.0, ge=0.0, alias="RATE_LIMIT_SECONDS")
@@ -35,7 +40,7 @@ class Settings(BaseSettings):
     ytdlp_auto_update_hours: int = Field(default=12, ge=1, alias="YTDLP_AUTO_UPDATE_HOURS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
-    @field_validator("cookies_file", "proxy_url", "yt_pot_provider_url", "local_bot_api_url", mode="before")
+    @field_validator("cookies_file", "proxy_url", "yt_pot_provider_url", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[str]:
         if isinstance(value, str):
@@ -43,11 +48,21 @@ class Settings(BaseSettings):
             return stripped if stripped else None
         return value  # type: ignore[return-value]
 
+    @field_validator("tg_api_base_url", mode="before")
+    @classmethod
+    def _default_api_url(cls, value: object) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip().rstrip("/")
+        return "https://api.telegram.org"
+
+    @property
+    def use_custom_api_server(self) -> bool:
+        return self.local_api_mode or self.tg_api_base_url.rstrip("/") != "https://api.telegram.org"
+
     @property
     def max_upload_bytes(self) -> int:
-        """50 MB for standard Telegram Bot API, 2000 MB when using local Bot API server."""
-        limit_mb = 2000 if self.local_bot_api_url else 50
-        return limit_mb * 1024 * 1024
+        """Upload size limit in bytes (default 50 MB for official API, up to 2000 MB for local server)."""
+        return self.max_upload_mb * 1024 * 1024
 
     @property
     def resolved_download_dir(self) -> Path:

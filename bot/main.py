@@ -33,10 +33,17 @@ async def main() -> None:
         logger.warning("ffmpeg not found in PATH; video merging and MP3 extraction will fail")
 
     session: AiohttpSession | None = None
-    if settings.local_bot_api_url:
-        logger.info(f"Using local Telegram Bot API server url={settings.local_bot_api_url}")
+    if settings.use_custom_api_server:
+        logger.info(
+            f"Using local/custom Telegram Bot API server url={settings.tg_api_base_url} "
+            f"local_mode={settings.local_api_mode} max_upload_mb={settings.max_upload_mb}"
+        )
         session = AiohttpSession(
-            api=TelegramAPIServer.from_base(settings.local_bot_api_url)
+            api=TelegramAPIServer.from_base(
+                settings.tg_api_base_url,
+                is_local=settings.local_api_mode,
+            ),
+            timeout=600.0,
         )
 
     bot = Bot(
