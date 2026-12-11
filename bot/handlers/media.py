@@ -247,7 +247,7 @@ def build_media_router(
         if not isinstance(status_msg, Message):
             return
 
-        # Resolve short links (pin.it, redd.it, Reddit /s/) through scoped proxy & strip tracking params
+        # Resolve short links (pin.it) through scoped proxy & strip tracking params
         try:
             target_url = await resolve_and_clean_url(
                 validated.url,

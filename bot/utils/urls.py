@@ -34,10 +34,6 @@ _PLATFORM_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "tiktok": re.compile(r"^/@[^/?#]+/(?:video|photo)/\d+|^/(?:t|v|share)/[^/?#]+", re.IGNORECASE),
     "twitter": re.compile(r"^/(?:[^/?#]+/status|i/(?:web/)?status|status)/\d+", re.IGNORECASE),
-    "reddit": re.compile(
-        r"^/(?:r/[^/?#]+/(?:comments|s)/[^/?#]+|user/[^/?#]+/comments/[^/?#]+|comments/[^/?#]+|gallery/[^/?#]+)",
-        re.IGNORECASE,
-    ),
     "pinterest": re.compile(r"^/pin/[^/?#]+", re.IGNORECASE),
 }
 
@@ -64,11 +60,6 @@ PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
         "x.com",
         "fxtwitter.com",
         "vxtwitter.com",
-    ),
-    "reddit": (
-        "reddit.com",
-        "redd.it",
-        "v.redd.it",
     ),
     "pinterest": (
         "pin.it",
@@ -117,9 +108,6 @@ def _is_valid_media_path(platform: str, parsed: ParseResult) -> bool:
     if platform == "tiktok" and (_host_matches(host, "vm.tiktok.com") or _host_matches(host, "vt.tiktok.com")):
         return len(path.strip("/")) > 0
 
-    if platform == "reddit" and (_host_matches(host, "redd.it") or _host_matches(host, "v.redd.it")):
-        return len(path.strip("/")) > 0
-
     if platform == "pinterest" and _host_matches(host, "pin.it"):
         return len(path.strip("/")) > 0
 
@@ -147,16 +135,8 @@ def strip_tracking_params(raw_url: str) -> str:
     )
 
 
-def _is_reddit_share_link(raw_url: str) -> bool:
-    parsed = urlparse(raw_url)
-    host = (parsed.hostname or "").lower()
-    return _host_matches(host, "reddit.com") and bool(
-        re.match(r"^/r/[^/?#]+/s/[^/?#]+", parsed.path, re.IGNORECASE)
-    )
-
-
 class RedirectResolutionError(Exception):
-    """Raised when a short/share link (e.g. Reddit /s/) cannot be resolved."""
+    """Raised when a short/share link cannot be resolved."""
 
     def __init__(self, user_message: str, detail: str = "") -> None:
         super().__init__(user_message)
@@ -167,9 +147,7 @@ class RedirectResolutionError(Exception):
 def _needs_redirect_resolution(raw_url: str) -> bool:
     parsed = urlparse(raw_url)
     host = (parsed.hostname or "").lower()
-    if _host_matches(host, "pin.it") or _host_matches(host, "redd.it"):
-        return True
-    return _is_reddit_share_link(raw_url)
+    return _host_matches(host, "pin.it")
 
 
 async def resolve_and_clean_url(
@@ -177,12 +155,11 @@ async def resolve_and_clean_url(
     proxy_url: Optional[str] = None,
     timeout: float = 8.0,
 ) -> str:
-    """Resolve short links (pin.it, redd.it, Reddit /s/ share links) and strip tracking params."""
+    """Resolve short links (pin.it) and strip tracking params."""
     target = raw_url.strip()
     if not _needs_redirect_resolution(target):
         return strip_tracking_params(target)
 
-    is_reddit_share = _is_reddit_share_link(target)
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -210,29 +187,12 @@ async def resolve_and_clean_url(
         ) as session:
             async with session.head(target, allow_redirects=True, proxy=http_proxy) as resp:
                 resolved = str(resp.url)
-                status = resp.status
-                if status in (403, 405, 429) or resolved == target:
+                if resp.status in (403, 405, 429) or resolved == target:
                     async with session.get(target, allow_redirects=True, proxy=http_proxy) as get_resp:
                         resolved = str(get_resp.url)
-                        status = get_resp.status
 
-            cleaned = strip_tracking_params(resolved)
-            if is_reddit_share and _is_reddit_share_link(cleaned):
-                raise RedirectResolutionError(
-                    "Could not resolve this Reddit share link (Reddit may be blocking the server). "
-                    "Try opening it in your browser and sending the full post URL.",
-                    detail=f"status={status} unresolved={cleaned}",
-                )
-            return cleaned
-    except RedirectResolutionError:
-        raise
-    except Exception as exc:
-        if is_reddit_share:
-            raise RedirectResolutionError(
-                "Could not resolve this Reddit share link (Reddit may be blocking the server). "
-                "Try opening it in your browser and sending the full post URL.",
-                detail=str(exc),
-            ) from exc
+            return strip_tracking_params(resolved)
+    except Exception:
         return strip_tracking_params(target)
 
 

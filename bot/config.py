@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     cookies_file: Optional[str] = Field(default=None, alias="COOKIES_FILE")
     proxy_url: Optional[str] = Field(default=None, alias="PROXY_URL")
     proxy_domains_raw: str = Field(
-        default="reddit.com,redd.it,pinterest.com,pin.it",
+        default="pinterest.com,pin.it",
         alias="PROXY_DOMAINS",
     )
     yt_pot_provider_url: Optional[str] = Field(default=None, alias="YT_POT_PROVIDER_URL")
