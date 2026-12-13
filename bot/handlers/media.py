@@ -324,15 +324,23 @@ def build_media_router(
                 pass
 
         except DownloadError as exc:
-            logger.error(f"DownloadError extractor={exc.extractor} user_msg={exc.user_message!r} detail={exc.detail}")
+            logger.error(
+                f"DownloadError category={exc.alert_category} extractor={exc.extractor} "
+                f"user_msg={exc.user_message!r} detail={exc.detail}"
+            )
             await status_msg.edit_text(f"❌ {html.escape(exc.user_message)}")
-            if exc.is_blocked:
+            if exc.alert_category in ("blocked", "auth"):
+                title = (
+                    "🚨 <b>Site Block Alert (403/429)</b>"
+                    if exc.alert_category == "blocked"
+                    else "🔑 <b>Cookies / Login Required Alert</b>"
+                )
                 logger.error(
-                    f"ADMIN_ALERT: extractor={exc.extractor} blocked on {target_url} | {exc.first_error_line}"
+                    f"ADMIN_ALERT ({exc.alert_category}): extractor={exc.extractor} on {target_url} | {exc.first_error_line}"
                 )
                 if status_msg.bot and settings.admin_ids:
                     alert = (
-                        f"🚨 <b>Site Block Alert</b>\n"
+                        f"{title}\n"
                         f"<b>Extractor:</b> <code>{html.escape(exc.extractor or validated.platform)}</code>\n"
                         f"<b>URL:</b> <code>{html.escape(target_url)}</code>\n"
                         f"<b>Error:</b> <code>{html.escape(exc.first_error_line)}</code>"

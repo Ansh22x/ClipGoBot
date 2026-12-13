@@ -28,12 +28,14 @@ class DownloadError(Exception):
         detail: str = "",
         is_blocked: bool = False,
         extractor: str = "",
+        alert_category: str = "",
     ) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.detail = detail
         self.is_blocked = is_blocked
         self.extractor = extractor
+        self.alert_category = alert_category
 
     @property
     def first_error_line(self) -> str:
@@ -87,28 +89,26 @@ class _YTDLPLogger:
         self.messages.append(f"ERROR: {msg}")
 
 
-def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
-    """Convert raw yt-dlp/gallery-dl error text into (user_message, is_blocked)."""
+def map_ytdlp_error(raw_error: str) -> tuple[str, str]:
+    """Convert raw yt-dlp/gallery-dl error text into (user_message, category)."""
     lower = raw_error.lower()
     if any(
         k in lower
         for k in (
-            "private video",
-            "this video is private",
-            "only available to members",
-            "nsfw",
-            "over 18",
-            "quarantined",
+            "401 unauthorized",
+            "http error 401",
             "login required",
+            "redirect to login",
             "sign in to confirm your age",
             "cookies are required",
             "authentication",
             "must be logged in",
             "registered users",
-            "http error 401",
+            "empty media response",
+            "instagram api is not granting access",
         )
     ):
-        return "This post is private, NSFW, or requires login.", False
+        return "Login or fresh cookies are required to download this post.", "auth"
     if any(
         k in lower
         for k in (
@@ -120,10 +120,29 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
             "too many requests",
             "rate-limit",
             "rate limit",
-            "blocked",
         )
     ):
-        return "This site is blocking the server (403/429). The admin has been notified.", True
+        return "This site is rate-limiting or blocking the server (403/429). The admin has been notified.", "blocked"
+    if any(
+        k in lower
+        for k in (
+            "private video",
+            "this video is private",
+            "only available to members",
+            "nsfw",
+            "over 18",
+            "quarantined",
+            "video unavailable",
+            "this video is unavailable",
+            "not available in your country",
+            "geo-restricted",
+            "has been removed",
+            "deleted",
+            "404",
+            "not found",
+        )
+    ):
+        return "This post is private, deleted, or unavailable.", "private_or_deleted"
     if any(
         k in lower
         for k in (
@@ -133,27 +152,14 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, bool]:
             "there is no video",
             "no media",
             "unable to extract",
-        )
-    ):
-        return "No downloadable media was found in this post.", False
-    if any(
-        k in lower
-        for k in (
-            "video unavailable",
-            "this video is unavailable",
-            "not available in your country",
-            "geo-restricted",
-            "has been removed",
-            "deleted",
-            "404",
-            "not found",
+            "could not find",
             "unsupported url",
         )
     ):
-        return "This post is unsupported, unavailable, or has been deleted.", False
+        return "No downloadable media was found in this post.", "no_media"
     if "ffmpeg" in lower or "ffprobe" in lower:
-        return "Server configuration error: ffmpeg is missing.", False
-    return "Could not extract media from this post (site may have changed or requires cookies).", False
+        return "Server configuration error: ffmpeg is missing.", "ffmpeg"
+    return "Failed to download media. Please try another link or try again later.", "other"
 
 
 def _build_ydl_opts(
@@ -346,16 +352,25 @@ def _sync_gallery_dl_fallback(
         return None, f"gallery-dl error: {exc}"
 
     download_sec = time.perf_counter() - dl_start
+    stdout_str = (proc.stdout or "").strip()
+    stderr_str = (proc.stderr or "").strip()
+    if stdout_str:
+        logger.info(f"gallery-dl stdout platform={platform} rc={proc.returncode}:\n{stdout_str}")
+    if stderr_str:
+        logger.warning(f"gallery-dl stderr platform={platform} rc={proc.returncode}:\n{stderr_str}")
+
     files = sorted(
         (
             p
             for p in job_dir.rglob("*")
             if p.is_file() and p.suffix.lower() in (_IMAGE_EXTS | _VIDEO_EXTS)
         ),
-        key=lambda p: p.name,
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
     )
     if not files:
-        detail = (proc.stderr or proc.stdout or f"gallery-dl exited rc={proc.returncode}").strip()
+        detail = "\n".join(part for part in (stderr_str, stdout_str) if part).strip()
+        if not detail:
+            detail = f"gallery-dl exited rc={proc.returncode} with no output files"
         return None, detail
 
     total_size = sum(p.stat().st_size for p in files)
@@ -477,6 +492,9 @@ def _sync_download_attempt(
         except Exception as exc:
             last_exc = exc
             all_logs.extend(ydl_logger.messages)
+            if mode != "audio" and _should_try_gallery_dl(str(exc)):
+                logger.info(f"yt-dlp reported no video for {platform}; switching immediately to gallery-dl")
+                break
             if attempt_idx < len(client_strategies) - 1:
                 backoff = 1.5 * (2**attempt_idx)
                 logger.warning(
@@ -490,6 +508,7 @@ def _sync_download_attempt(
         combined_detail = f"{last_exc}\n{combined_detail}".strip()
 
     extractor_name = f"yt-dlp ({platform})"
+    error_source = combined_detail
     if mode != "audio" and _should_try_gallery_dl(combined_detail):
         logger.info(f"yt-dlp found no video for {platform}, trying gallery-dl fallback")
         g_res, g_err = _sync_gallery_dl_fallback(
@@ -497,13 +516,20 @@ def _sync_download_attempt(
         )
         if g_res is not None:
             return g_res, all_logs
-        extractor_name = f"yt-dlp + gallery-dl ({platform})"
+        extractor_name = f"gallery-dl ({platform})"
         if g_err:
-            combined_detail = f"{combined_detail}\n[gallery-dl] {g_err}".strip()
+            error_source = g_err
+            combined_detail = f"[gallery-dl] {g_err}\n{combined_detail}".strip()
 
     shutil.rmtree(job_dir, ignore_errors=True)
-    user_msg, is_blocked = map_ytdlp_error(combined_detail)
-    raise DownloadError(user_msg, detail=combined_detail, is_blocked=is_blocked, extractor=extractor_name)
+    user_msg, category = map_ytdlp_error(error_source)
+    raise DownloadError(
+        user_msg,
+        detail=error_source,
+        is_blocked=(category == "blocked"),
+        extractor=extractor_name,
+        alert_category=category,
+    )
 
 
 async def download_media(
