@@ -147,7 +147,11 @@ class RedirectResolutionError(Exception):
 def _needs_redirect_resolution(raw_url: str) -> bool:
     parsed = urlparse(raw_url)
     host = (parsed.hostname or "").lower()
-    return _host_matches(host, "pin.it")
+    return (
+        _host_matches(host, "pin.it")
+        or _host_matches(host, "vt.tiktok.com")
+        or _host_matches(host, "vm.tiktok.com")
+    )
 
 
 async def resolve_and_clean_url(
@@ -155,7 +159,7 @@ async def resolve_and_clean_url(
     proxy_url: Optional[str] = None,
     timeout: float = 8.0,
 ) -> str:
-    """Resolve short links (pin.it) and strip tracking params."""
+    """Resolve short links (pin.it, vt.tiktok.com, vm.tiktok.com) and strip tracking params."""
     target = raw_url.strip()
     if not _needs_redirect_resolution(target):
         return strip_tracking_params(target)

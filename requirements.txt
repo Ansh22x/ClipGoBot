@@ -6,4 +6,5 @@ python-dotenv>=1.0.1
 # Keep yt-dlp unpinned; update to latest nightly with:
 # pip install -U --pre "yt-dlp[default]"
 yt-dlp[default]
+curl_cffi
 gallery-dl

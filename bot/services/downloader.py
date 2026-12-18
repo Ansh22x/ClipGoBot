@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from bot.config import Settings
 
@@ -171,6 +172,7 @@ def _build_ydl_opts(
     player_clients: Optional[list[str]] = None,
     verbose: bool = False,
     proxy_url: Optional[str] = None,
+    impersonate: Optional[ImpersonateTarget] = None,
 ) -> dict[str, Any]:
     outtmpl = str(job_dir / "%(id)s.%(ext)s")
 
@@ -207,6 +209,9 @@ def _build_ydl_opts(
 
     if proxy_url:
         opts["proxy"] = proxy_url
+
+    if impersonate is not None:
+        opts["impersonate"] = impersonate
 
     cookies_path = settings.resolved_cookies_path
     if cookies_path:
@@ -403,6 +408,40 @@ def _sync_gallery_dl_fallback(
     )
 
 
+def _get_tiktok_impersonate_targets(preferred: str) -> list[ImpersonateTarget]:
+    """Build ordered list of ImpersonateTarget values for TikTok, starting with preferred."""
+    targets: list[ImpersonateTarget] = []
+    seen_clients: set[str] = set()
+
+    pref_str = (preferred or "chrome").strip()
+    try:
+        pref_target = ImpersonateTarget.from_str(pref_str)
+        targets.append(pref_target)
+        if pref_target.client:
+            seen_clients.add(pref_target.client.lower())
+    except Exception:
+        targets.append(ImpersonateTarget.from_str("chrome"))
+        seen_clients.add("chrome")
+
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "ignoreconfig": True}) as ydl:
+            available = ydl._get_available_impersonate_targets()
+        for entry in available:
+            t = entry[0] if isinstance(entry, tuple) else entry
+            if not isinstance(t, ImpersonateTarget) or not t.client:
+                continue
+            client_key = t.client.lower()
+            if client_key not in seen_clients:
+                seen_clients.add(client_key)
+                targets.append(t)
+            if len(targets) >= 4:
+                break
+    except Exception as exc:
+        logger.debug(f"Could not enumerate yt-dlp impersonate targets: {exc}")
+
+    return targets
+
+
 def _sync_download_attempt(
     settings: Settings,
     url: str,
@@ -422,21 +461,27 @@ def _sync_download_attempt(
     job_dir = base_temp / uuid.uuid4().hex
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    # Attempt player-client fallbacks on YouTube retries
-    client_strategies: list[Optional[list[str]]]
+    # Attempt player-client fallbacks on YouTube, or impersonate target fallbacks on TikTok
+    strategies: list[tuple[Optional[list[str]], Optional[ImpersonateTarget]]]
     if platform == "youtube":
-        client_strategies = [None, ["android_vr", "web"], ["tv_simply", "web"]]
+        strategies = [(None, None), (["android_vr", "web"], None), (["tv_simply", "web"], None)]
+    elif platform == "tiktok":
+        strategies = [(None, t) for t in _get_tiktok_impersonate_targets(settings.tiktok_impersonate)]
     else:
-        client_strategies = [None, None]
+        strategies = [(None, None), (None, None)]
 
     all_logs: list[str] = []
     last_exc: Optional[Exception] = None
+    last_impersonate_str = ""
 
-    for attempt_idx, clients in enumerate(client_strategies):
+    for attempt_idx, (clients, imp_target) in enumerate(strategies):
         # Clean partial files between retries
         for leftover in job_dir.iterdir():
             if leftover.is_file():
                 leftover.unlink(missing_ok=True)
+
+        if imp_target is not None:
+            last_impersonate_str = str(imp_target)
 
         ydl_logger = _YTDLPLogger(verbose=verbose)
         scoped_proxy = settings.proxy_for_url(url)
@@ -449,6 +494,7 @@ def _sync_download_attempt(
             player_clients=clients,
             verbose=verbose,
             proxy_url=scoped_proxy,
+            impersonate=imp_target,
         )
 
         try:
@@ -492,14 +538,19 @@ def _sync_download_attempt(
         except Exception as exc:
             last_exc = exc
             all_logs.extend(ydl_logger.messages)
+            if scoped_proxy and imp_target is not None:
+                logger.warning(
+                    f"TikTok download failed via proxy with impersonate={imp_target} "
+                    f"(note: TLS impersonation can break through some HTTP proxies): {exc}"
+                )
             if mode != "audio" and _should_try_gallery_dl(str(exc)):
                 logger.info(f"yt-dlp reported no video for {platform}; switching immediately to gallery-dl")
                 break
-            if attempt_idx < len(client_strategies) - 1:
+            if attempt_idx < len(strategies) - 1:
                 backoff = 1.5 * (2**attempt_idx)
                 logger.warning(
                     f"Download attempt {attempt_idx + 1} failed platform={platform} "
-                    f"clients={clients} retrying_in={backoff}s err={exc}"
+                    f"clients={clients} impersonate={imp_target} retrying_in={backoff}s err={exc}"
                 )
                 time.sleep(backoff)
 
@@ -507,16 +558,20 @@ def _sync_download_attempt(
     if last_exc:
         combined_detail = f"{last_exc}\n{combined_detail}".strip()
 
-    extractor_name = f"yt-dlp ({platform})"
+    extractor_name = f"yt-dlp ({platform}"
+    if last_impersonate_str:
+        extractor_name += f", impersonate={last_impersonate_str}"
+    extractor_name += ")"
+
     error_source = combined_detail
-    if mode != "audio" and _should_try_gallery_dl(combined_detail):
-        logger.info(f"yt-dlp found no video for {platform}, trying gallery-dl fallback")
+    if mode != "audio" and (platform == "tiktok" or _should_try_gallery_dl(combined_detail)):
+        logger.info(f"yt-dlp failed for {platform}, trying gallery-dl fallback")
         g_res, g_err = _sync_gallery_dl_fallback(
             settings, url, platform, job_dir, proxy_url=settings.proxy_for_url(url)
         )
         if g_res is not None:
             return g_res, all_logs
-        extractor_name = f"gallery-dl ({platform})"
+        extractor_name = f"{extractor_name} + gallery-dl"
         if g_err:
             error_source = g_err
             combined_detail = f"[gallery-dl] {g_err}\n{combined_detail}".strip()

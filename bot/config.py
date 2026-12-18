@@ -52,6 +52,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("DOWNLOAD_DIR", "TEMP_DIR"),
     )
     ytdlp_auto_update_hours: int = Field(default=12, ge=1, alias="YTDLP_AUTO_UPDATE_HOURS")
+    tiktok_impersonate: str = Field(default="chrome", alias="TIKTOK_IMPERSONATE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     admin_ids_raw: Optional[str] = Field(default=None, alias="ADMIN_IDS")
 
