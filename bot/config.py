@@ -53,10 +53,19 @@ class Settings(BaseSettings):
     )
     ytdlp_auto_update_hours: int = Field(default=12, ge=1, alias="YTDLP_AUTO_UPDATE_HOURS")
     tiktok_impersonate: str = Field(default="chrome", alias="TIKTOK_IMPERSONATE")
+    tiktok_fallback_api: Optional[str] = Field(default=None, alias="TIKTOK_FALLBACK_API")
+    debug_save_pages: bool = Field(default=False, alias="DEBUG_SAVE_PAGES")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     admin_ids_raw: Optional[str] = Field(default=None, alias="ADMIN_IDS")
 
-    @field_validator("cookies_file", "proxy_url", "yt_pot_provider_url", "admin_ids_raw", mode="before")
+    @field_validator(
+        "cookies_file",
+        "proxy_url",
+        "yt_pot_provider_url",
+        "tiktok_fallback_api",
+        "admin_ids_raw",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[str]:
         if isinstance(value, str):
@@ -130,6 +139,13 @@ class Settings(BaseSettings):
             if path.is_file() and path.stat().st_size > 0:
                 return path.resolve()
         return None
+
+    def cookies_for_platform(self, platform: str) -> Optional[Path]:
+        """Prefer per-site cookies/<platform>.txt if present, else fall back to resolved_cookies_path."""
+        per_site = BASE_DIR / "cookies" / f"{platform.lower()}.txt"
+        if per_site.is_file() and per_site.stat().st_size > 0:
+            return per_site.resolve()
+        return self.resolved_cookies_path
 
 
 @lru_cache(maxsize=1)

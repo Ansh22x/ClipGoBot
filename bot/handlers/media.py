@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional, cast
 
 from aiogram import F, Router
+import yt_dlp
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
@@ -171,6 +172,7 @@ def build_media_router(
     router = Router(name="media")
     # Short-lived map for inline button callbacks (Telegram limits callback_data to 64 bytes)
     pending_links: dict[str, tuple[int, ValidatedURL]] = {}
+    last_tiktok_alert_ts: float = 0.0
 
     @router.message(F.text & ~F.text.startswith("/"))
     async def handle_text_message(message: Message) -> None:
@@ -324,21 +326,33 @@ def build_media_router(
                 pass
 
         except DownloadError as exc:
+            nonlocal last_tiktok_alert_ts
             logger.error(
                 f"DownloadError category={exc.alert_category} extractor={exc.extractor} "
                 f"user_msg={exc.user_message!r} detail={exc.detail}"
             )
             await status_msg.edit_text(f"❌ {html.escape(exc.user_message)}")
-            if exc.alert_category in ("blocked", "auth"):
-                title = (
-                    "🚨 <b>Site Block Alert (403/429)</b>"
-                    if exc.alert_category == "blocked"
-                    else "🔑 <b>Cookies / Login Required Alert</b>"
-                )
+            if exc.alert_category in ("blocked", "auth", "tiktok_antibot"):
+                now = time.monotonic()
+                should_notify = True
+                if exc.alert_category == "tiktok_antibot":
+                    if last_tiktok_alert_ts > 0 and (now - last_tiktok_alert_ts) < 3600:
+                        should_notify = False
+                    else:
+                        last_tiktok_alert_ts = now
+
+                if exc.alert_category == "tiktok_antibot":
+                    ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+                    title = f"🛡️ <b>TikTok anti-bot/extractor failure</b> (yt-dlp {html.escape(ytdlp_ver)})"
+                elif exc.alert_category == "blocked":
+                    title = "🚨 <b>Site Block Alert (403/429)</b>"
+                else:
+                    title = "🔑 <b>Cookies / Login Required Alert</b>"
+
                 logger.error(
                     f"ADMIN_ALERT ({exc.alert_category}): extractor={exc.extractor} on {target_url} | {exc.first_error_line}"
                 )
-                if status_msg.bot and settings.admin_ids:
+                if should_notify and status_msg.bot and settings.admin_ids:
                     alert = (
                         f"{title}\n"
                         f"<b>Extractor:</b> <code>{html.escape(exc.extractor or validated.platform)}</code>\n"

@@ -25,6 +25,7 @@ data/cookies.json
 # Temporary downloaded media
 downloads/*
 !downloads/.gitkeep
+debug/
 
 # IDE and OS files
 .vscode/

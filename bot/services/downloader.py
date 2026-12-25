@@ -9,11 +9,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import quote_plus
 
+import requests
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
-from bot.config import Settings
+from bot.config import BASE_DIR, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +98,15 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, str]:
     if any(
         k in lower
         for k in (
+            "unable to extract universal data for rehydration",
+            "unexpected response from webpage request",
+            "unable to solve js challenge",
+        )
+    ):
+        return "TikTok is not allowing downloads from the server right now. Please try again later.", "tiktok_antibot"
+    if any(
+        k in lower
+        for k in (
             "401 unauthorized",
             "http error 401",
             "login required",
@@ -166,6 +177,7 @@ def map_ytdlp_error(raw_error: str) -> tuple[str, str]:
 def _build_ydl_opts(
     settings: Settings,
     job_dir: Path,
+    platform: str,
     mode: MediaMode,
     max_height: int,
     ydl_logger: _YTDLPLogger,
@@ -213,7 +225,7 @@ def _build_ydl_opts(
     if impersonate is not None:
         opts["impersonate"] = impersonate
 
-    cookies_path = settings.resolved_cookies_path
+    cookies_path = settings.cookies_for_platform(platform)
     if cookies_path:
         opts["cookiefile"] = str(cookies_path)
 
@@ -334,7 +346,7 @@ def _sync_gallery_dl_fallback(
             leftover.unlink(missing_ok=True)
 
     cmd = ["gallery-dl", "--no-mtime", "-D", str(job_dir)]
-    cookies_path = settings.resolved_cookies_path
+    cookies_path = settings.cookies_for_platform(platform)
     if cookies_path:
         cmd.extend(["--cookies", str(cookies_path)])
     if proxy_url:
@@ -434,12 +446,108 @@ def _get_tiktok_impersonate_targets(preferred: str) -> list[ImpersonateTarget]:
             if client_key not in seen_clients:
                 seen_clients.add(client_key)
                 targets.append(t)
-            if len(targets) >= 4:
+            if len(targets) >= 2:
                 break
     except Exception as exc:
         logger.debug(f"Could not enumerate yt-dlp impersonate targets: {exc}")
 
     return targets
+
+
+def _save_debug_page(url: str, platform: str, proxy_url: Optional[str]) -> None:
+    """Save failing page HTML to debug/ when DEBUG_SAVE_PAGES=true."""
+    debug_dir = BASE_DIR / "debug"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    out_file = debug_dir / f"{platform}_{int(time.time())}.html"
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    try:
+        try:
+            from curl_cffi import requests as cffi_requests  # type: ignore[import-untyped]
+
+            resp = cffi_requests.get(url, impersonate="chrome", timeout=10, proxies=proxies)
+        except Exception:
+            resp = requests.get(
+                url,
+                timeout=10,
+                proxies=proxies,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            )
+        out_file.write_text(resp.text or "", encoding="utf-8", errors="replace")
+        logger.info(f"Saved debug page status={resp.status_code} path={out_file}")
+    except Exception as exc:
+        logger.warning(f"Failed to save debug page for {url}: {exc}")
+
+
+def _sync_tiktok_fallback_api(
+    settings: Settings,
+    url: str,
+    job_dir: Path,
+) -> tuple[Optional[DownloadResult], str]:
+    """Optional third-party TikTok API fallback (disabled unless TIKTOK_FALLBACK_API is set)."""
+    api_template = settings.tiktok_fallback_api
+    if not api_template:
+        return None, ""
+
+    encoded = quote_plus(url)
+    if "{url}" in api_template:
+        endpoint = api_template.replace("{url}", encoded)
+    else:
+        sep = "&" if "?" in api_template else "?"
+        endpoint = f"{api_template}{sep}url={encoded}"
+
+    dl_start = time.perf_counter()
+    try:
+        resp = requests.get(endpoint, timeout=15)
+        if resp.status_code >= 400:
+            return None, f"TIKTOK_FALLBACK_API HTTP {resp.status_code}"
+        payload = resp.json()
+    except Exception as exc:
+        return None, f"TIKTOK_FALLBACK_API error: {exc}"
+
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return None, "TIKTOK_FALLBACK_API returned invalid JSON"
+
+    video_url = (
+        data.get("hdplay")
+        or data.get("play")
+        or data.get("video_url")
+        or data.get("url")
+    )
+    if not isinstance(video_url, str) or not video_url.startswith(("http://", "https://")):
+        return None, "TIKTOK_FALLBACK_API returned no video URL"
+
+    dst_path = job_dir / "tiktok_fallback.mp4"
+    try:
+        with requests.get(video_url, stream=True, timeout=60) as media_resp:
+            media_resp.raise_for_status()
+            with dst_path.open("wb") as fh:
+                for chunk in media_resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        fh.write(chunk)
+    except Exception as exc:
+        dst_path.unlink(missing_ok=True)
+        return None, f"TIKTOK_FALLBACK_API download failed: {exc}"
+
+    if not dst_path.is_file() or dst_path.stat().st_size == 0:
+        return None, "TIKTOK_FALLBACK_API produced empty file"
+
+    thumb = _generate_thumbnail_ffmpeg(dst_path, job_dir)
+    title = str(data.get("title") or "TikTok Video")
+    duration = int(data.get("duration") or 0)
+    return (
+        DownloadResult(
+            file_path=dst_path,
+            job_dir=job_dir,
+            mode="video",
+            title=title,
+            duration=duration,
+            thumbnail_path=thumb,
+            file_size=dst_path.stat().st_size,
+            download_sec=time.perf_counter() - dl_start,
+        ),
+        "",
+    )
 
 
 def _sync_download_attempt(
@@ -488,6 +596,7 @@ def _sync_download_attempt(
         opts = _build_ydl_opts(
             settings=settings,
             job_dir=job_dir,
+            platform=platform,
             mode=mode,
             max_height=max_height,
             ydl_logger=ydl_logger,
@@ -564,10 +673,11 @@ def _sync_download_attempt(
     extractor_name += ")"
 
     error_source = combined_detail
+    scoped_proxy = settings.proxy_for_url(url)
     if mode != "audio" and (platform == "tiktok" or _should_try_gallery_dl(combined_detail)):
         logger.info(f"yt-dlp failed for {platform}, trying gallery-dl fallback")
         g_res, g_err = _sync_gallery_dl_fallback(
-            settings, url, platform, job_dir, proxy_url=settings.proxy_for_url(url)
+            settings, url, platform, job_dir, proxy_url=scoped_proxy
         )
         if g_res is not None:
             return g_res, all_logs
@@ -576,12 +686,24 @@ def _sync_download_attempt(
             error_source = g_err
             combined_detail = f"[gallery-dl] {g_err}\n{combined_detail}".strip()
 
+    if platform == "tiktok" and mode != "audio" and settings.tiktok_fallback_api:
+        logger.info("gallery-dl failed for tiktok, trying configured TIKTOK_FALLBACK_API")
+        api_res, api_err = _sync_tiktok_fallback_api(settings, url, job_dir)
+        if api_res is not None:
+            return api_res, all_logs
+        if api_err:
+            combined_detail = f"[fallback-api] {api_err}\n{combined_detail}".strip()
+
+    if settings.debug_save_pages:
+        _save_debug_page(url, platform, scoped_proxy)
+
     shutil.rmtree(job_dir, ignore_errors=True)
-    user_msg, category = map_ytdlp_error(error_source)
+    # Preserve TikTok anti-bot classification even if gallery-dl returns a generic error
+    user_msg, category = map_ytdlp_error(combined_detail if platform == "tiktok" else error_source)
     raise DownloadError(
         user_msg,
         detail=error_source,
-        is_blocked=(category == "blocked"),
+        is_blocked=(category in ("blocked", "tiktok_antibot")),
         extractor=extractor_name,
         alert_category=category,
     )
